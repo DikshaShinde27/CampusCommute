@@ -7,9 +7,11 @@ st.set_page_config(
     page_icon="🚗",
     layout="wide",
 )
+
 #sies gst nerul coordinates
 SIES_GST_LAT=19.0368
 SIES_GST_LON=73.0158
+
 #initializing streamlit session state for coordinates
 if "pickup_coords" not in st.session_state:
     st.session_state["pickup_coords"] = None
@@ -17,71 +19,76 @@ if "dropoff_coords" not in st.session_state:
     st.session_state["dropoff_coords"] = None
 
 st.title("🚗 Smart Campus Commute")
-st.caption("Pure Python Ride-Pooling System | SIES GST, Nerul")
+st.caption("Institutional Carpooling & Fuel Cost Optimizer")
 
-#layout: 2 columns (left for map, right for interaction)
-col_map,col_panel=st.columns([2,1])
+#tab navigation
+tab_rider ,tab_driver = st.tabs(["🔍 Find a Ride (Passenger)", "🚘 Offer a Ride (Driver)"])
 
-with col_map:
-    #creating folium map centered at sies gst nerul
-    campus_map = folium.Map(
-        location=[SIES_GST_LAT,SIES_GST_LON],
-        zoom_start=14,
-        tiles = "OpenStreetMap"
-    )
-    #add sies gst campus destination marker to map
-    folium.Marker(
-        location=[SIES_GST_LAT,SIES_GST_LON], 
+#--tab1:passenger search
+with tab_rider:
+    st.subheader("Passenger Route Matching")
+    #layout: 2 columns (left for map, right for interaction)
+    col_map,col_form=st.columns([2,1])
+    with col_map:
+        #creating folium map centered at sies gst nerul
+        st.write("**Click on the map to select your pickup location:**")
+        m=folium.Map(location=[SIES_GST_LAT,SIES_GST_LON],
+                    zoom_start=14,
+                    tiles = "OpenStreetMap"  )
+        #campus landmark marker
+        folium.Marker(
+        [SIES_GST_LAT,SIES_GST_LON], 
         popup="SIES GST, Nerul Campus",
         icon=folium.Icon(color="green", icon="university", prefix='fa')
-    ).add_to(campus_map)
-
-    #plot selected pickup marker if set
-    if st.session_state["pickup_coords"]:
-        folium.Marker(
-            location=st.session_state["pickup_coords"],
+        ).add_to(m)
+        #display selected pickup marker
+        if st.session_state["pickup_coords"]:
+            folium.Marker(
+            st.session_state["pickup_coords"],
             popup="Selected Pickup Location",
             icon=folium.Icon(color="blue", icon="car", prefix='fa')
-        ).add_to(campus_map)
+        ).add_to(m)
 
-    #render map canvas and capture click events
-    map_data = st_folium(
-        campus_map,
+        #render map canvas and capture click events
+        map_out = st_folium(
+        m,
         width="100%",
-        height=500,
-        key="scc_map_canvas")
+        height=450,
+        key="rider_map_canvas")
+        #process click events from map canvas
+        if map_out and map_out.get("last_clicked"):
+            lat=map_out["last_clicked"]["lat"]
+            lon=map_out["last_clicked"]["lng"]
+            st.session_state["pickup_coords"] = (lat, lon)
+            
+    with col_form:
+        st.write("###Trip Details")
+        email = st.text_input("Institutional Email ID",placeholder="student@sies.edu.in",key="rider_email")
 
-#process click events from map canvas
-if map_data and map_data.get("last_clicked"):
-    clicked_lat=map_data["last_clicked"]["lat"]
+        if st.session_state["pickup_coords"]:
+            p_lat,p_lon=st.session_state["pickup_coords"]
+            st.write(f"**Selected Pickup Location:** {p_lat:.4f}, {p_lon:.4f}")
+        else:
+            st.info("👈 Click any point on the map to set your pickup location.")
 
-    clicked_lon=map_data["last_clicked"]["lng"]
-    with col_panel:
-        st.subheader("📍 Location Selection")
-        st.write(f"**Last Clicked:** `{clicked_lat:.5f}, {clicked_lon:.5f}`")
+        destination = st.selectbox("Destination",["SIES GST Campus, Nerul","Custom Location"])
+        search_btn = st.button("🔍 Search for Rides",type="primary",use_container_width=True)
 
-        btn_col1,btn_col2 = st.columns(2)
-        if btn_col1.button("Set as Pickup Location"):
-            st.session_state["pickup_coords"] = (clicked_lat, clicked_lon)
-            st.success("Pickup location set successfully!")
-            st.rerun()
-        if btn_col2.button("Set as Dropoff Location"):
-            st.session_state["dropoff_coords"] = (clicked_lat, clicked_lon)
-            st.success("Dropoff location set successfully!")
-            st.rerun()
+#---tab2:driver offer
+with tab_driver:
+    st.subheader("Publish a Ride Offer")
+    d_col1,d_col2 = st.columns(2)
 
-with col_panel:
-    st.markdown("---")
-    st.subheader("🗺️ Trip Status")
+    with d_col1:
+        driver_email = st.text_input("Driver SIES Email ID",placeholder="driver@sies.edu.in",key="driver_email_input")
+        start_location = st.text_input("Start Location(eg:Thane Station/Panvel)",key="driver_start")
+        seats = st.number_input("Available Seats",min_value=1,max_value=6,step=1,value=3)
 
-    pickup = st.session_state["pickup_coords"]
-    dropoff = st.session_state["dropoff_coords"]
+    with d_col2:
+        dept_time = st.time_input("Departure Time")
+        mileage = st.number_input("Vehicle Mileage (km/l)",min_value=5.0,max_value=40.0,step=0.5,value=15.0)
+        fuel_price = st.number_input("Fuel price (₹/l)",min_value=80.0,max_value=150.0,value=104.0)
 
-    st.write(f"**Pickup Point:** {f'`{pickup[0]:.5f}, {pickup[1]:.5f}`' if pickup else '❌ Not Set'}")
-    st.write(f"**Drop-off Point:** {f'`{dropoff[0]:.5f}, {dropoff[1]:.5f}`' if dropoff else '❌ Not Set'}")
-
-    if st.button("Reset Selection",type = "secondary"):
-        st.session_state["pickup_coords"] = None
-        st.session_state["dropoff_coords"] = None
-        st.success("Pickup and Drop-off locations reset successfully!")
-        st.rerun()
+    publish_btn = st.button("🚘 Publish Ride Offer",type="primary",use_container_width=True)
+    if publish_btn:
+        st.success("✅ Ride offer published successfully! Passengers can now find your ride.")
