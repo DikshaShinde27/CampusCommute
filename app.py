@@ -20,6 +20,11 @@ from fares import (
     calculate_cost_per_passenger
 )
 
+from geocoding import (
+    search_places,
+    GeocodingError
+)
+
 
 # =========================================================
 # PAGE CONFIGURATION
@@ -68,6 +73,113 @@ if "last_destination_click" not in st.session_state:
 if "last_driver_click" not in st.session_state:
     st.session_state["last_driver_click"] = None
 
+if "pickup_name" not in st.session_state:
+    st.session_state["pickup_name"] = None
+
+if "dropoff_name" not in st.session_state:
+    st.session_state["dropoff_name"] = None
+
+
+# =========================================================
+# LOCATION SEARCH HELPERS
+# =========================================================
+
+def cached_search(query):
+    """Search for places (not cached, so failed lookups are never remembered)."""
+    return search_places(query)
+
+
+def apply_search_result(key, coords_key, name_key, text_widget_key):
+    """
+    Button callback: copy the chosen search result into session state.
+    Runs before the next rerun, so it may also update text-input values.
+    """
+
+    results = st.session_state.get(f"{key}_results", [])
+    index = st.session_state.get(f"{key}_choice")
+
+    if index is None or index >= len(results):
+        return
+
+    place = results[index]
+
+    st.session_state[coords_key] = (place["lat"], place["lng"])
+
+    if name_key:
+        st.session_state[name_key] = place["short_name"]
+
+    if text_widget_key:
+        st.session_state[text_widget_key] = place["short_name"]
+
+
+def location_search(
+    label,
+    key,
+    coords_key,
+    name_key=None,
+    text_widget_key=None
+):
+    """
+    Reusable search box: type a place, pick a result,
+    and store it as the selected location.
+    """
+
+    query = st.text_input(
+        f"🔎 Search {label}",
+        placeholder="e.g. Vashi Railway Station",
+        key=f"{key}_query"
+    )
+
+    if st.button(
+        f"Search {label}",
+        key=f"{key}_search_btn",
+        use_container_width=True
+    ):
+
+        st.session_state.pop(f"{key}_choice", None)
+
+        if not query.strip():
+
+            st.session_state[f"{key}_results"] = []
+            st.warning("Type a place name to search.")
+
+        else:
+
+            try:
+                with st.spinner("Searching..."):
+                    st.session_state[f"{key}_results"] = (
+                        cached_search(query.strip())
+                    )
+
+                if not st.session_state[f"{key}_results"]:
+                    st.info(
+                        "No places found. Try a more specific "
+                        "name or click on the map instead."
+                    )
+
+            except GeocodingError as error:
+                st.session_state[f"{key}_results"] = []
+                st.error(str(error))
+
+    results = st.session_state.get(f"{key}_results", [])
+
+    if results:
+
+        st.selectbox(
+            "Matching places",
+            options=list(range(len(results))),
+            format_func=lambda i: results[i]["label"],
+            key=f"{key}_choice"
+        )
+
+        st.button(
+            "📍 Use this location",
+            key=f"{key}_use_btn",
+            on_click=apply_search_result,
+            args=(key, coords_key, name_key, text_widget_key),
+            use_container_width=True
+        )
+
 
 # =========================================================
 # TITLE
@@ -105,16 +217,27 @@ with tab_rider:
 
     with col_map:
 
-        st.write(
-            "**Click on the map to select your pickup location:**"
+        location_search(
+            "pickup location",
+            key="pickup_search",
+            coords_key="pickup_coords",
+            name_key="pickup_name"
         )
 
+        st.write(
+            "**...or click on the map to select your pickup location:**"
+        )
+
+        if st.session_state["pickup_coords"]:
+            rider_center = list(st.session_state["pickup_coords"])
+            rider_zoom = 15
+        else:
+            rider_center = [SIES_GST_LAT, SIES_GST_LON]
+            rider_zoom = 14
+
         rider_map = folium.Map(
-            location=[
-                SIES_GST_LAT,
-                SIES_GST_LON
-            ],
-            zoom_start=14,
+            location=rider_center,
+            zoom_start=rider_zoom,
             tiles="OpenStreetMap"
         )
 
@@ -161,6 +284,7 @@ with tab_rider:
             if clicked != st.session_state["last_rider_click"]:
 
                 st.session_state["pickup_coords"] = clicked
+                st.session_state["pickup_name"] = None
                 st.session_state["last_rider_click"] = clicked
 
                 st.rerun()
@@ -184,9 +308,13 @@ with tab_rider:
 
             p_lat, p_lon = st.session_state["pickup_coords"]
 
+            pickup_label = (
+                st.session_state["pickup_name"]
+                or f"{p_lat:.4f}, {p_lon:.4f}"
+            )
+
             st.write(
-                f"**Selected Pickup:** "
-                f"{p_lat:.4f}, {p_lon:.4f}"
+                f"**Selected Pickup:** {pickup_label}"
             )
 
         else:
@@ -210,17 +338,28 @@ with tab_rider:
 
         if destination == "Custom Location":
 
+            location_search(
+                "drop-off location",
+                key="dropoff_search",
+                coords_key="dropoff_coords",
+                name_key="dropoff_name"
+            )
+
             st.write(
-                "**Click the destination map to select "
+                "**...or click the destination map to select "
                 "your drop-off location:**"
             )
 
+            if st.session_state["dropoff_coords"]:
+                dest_center = list(st.session_state["dropoff_coords"])
+                dest_zoom = 15
+            else:
+                dest_center = [SIES_GST_LAT, SIES_GST_LON]
+                dest_zoom = 14
+
             destination_map = folium.Map(
-                location=[
-                    SIES_GST_LAT,
-                    SIES_GST_LON
-                ],
-                zoom_start=14,
+                location=dest_center,
+                zoom_start=dest_zoom,
                 tiles="OpenStreetMap"
             )
 
@@ -256,6 +395,7 @@ with tab_rider:
                 if clicked != st.session_state["last_destination_click"]:
 
                     st.session_state["dropoff_coords"] = clicked
+                    st.session_state["dropoff_name"] = None
                     st.session_state["last_destination_click"] = clicked
 
                     st.rerun()
@@ -271,9 +411,15 @@ with tab_rider:
 
             d_lat, d_lon = st.session_state["dropoff_coords"]
 
+            dropoff_label = (
+                st.session_state["dropoff_name"]
+                if destination == "Custom Location"
+                and st.session_state["dropoff_name"]
+                else f"{d_lat:.4f}, {d_lon:.4f}"
+            )
+
             st.write(
-                f"**Selected Destination:** "
-                f"{d_lat:.4f}, {d_lon:.4f}"
+                f"**Selected Destination:** {dropoff_label}"
             )
 
 
@@ -288,6 +434,8 @@ with tab_rider:
 
             st.session_state["pickup_coords"] = None
             st.session_state["dropoff_coords"] = None
+            st.session_state["pickup_name"] = None
+            st.session_state["dropoff_name"] = None
             st.session_state["last_rider_click"] = None
             st.session_state["last_destination_click"] = None
 
@@ -589,16 +737,38 @@ with tab_driver:
     st.write("## Driver Route Map")
 
     st.write(
-        "Click the map once for the starting location "
-        "and once for the destination."
+        "Search for your start and destination, or click the "
+        "map once for the start and once for the destination."
     )
 
+    s_col1, s_col2 = st.columns(2)
+
+    with s_col1:
+        location_search(
+            "start location",
+            key="driver_start_search",
+            coords_key="driver_start_coords",
+            text_widget_key="driver_start"
+        )
+
+    with s_col2:
+        location_search(
+            "destination",
+            key="driver_dest_search",
+            coords_key="driver_destination_coords",
+            text_widget_key="driver_destination"
+        )
+
+    if st.session_state["driver_start_coords"]:
+        driver_center = list(st.session_state["driver_start_coords"])
+        driver_zoom = 13
+    else:
+        driver_center = [SIES_GST_LAT, SIES_GST_LON]
+        driver_zoom = 13
+
     driver_map = folium.Map(
-        location=[
-            SIES_GST_LAT,
-            SIES_GST_LON
-        ],
-        zoom_start=13,
+        location=driver_center,
+        zoom_start=driver_zoom,
         tiles="OpenStreetMap"
     )
 
