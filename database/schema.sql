@@ -1,11 +1,25 @@
-CREATE TABLE users (
+-- Safe to run on every start: every statement uses IF NOT EXISTS.
+-- Columns added after the first version (password, lockout, home location)
+-- are added to old databases by migrate_database() in db.py.
+
+CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
-    email TEXT NOT NULL UNIQUE
+    email TEXT NOT NULL UNIQUE,
+
+    -- login
+    password_hash TEXT,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT,
+
+    -- optional home location, used for first-day suggestions
+    home_name TEXT,
+    home_lat REAL,
+    home_lng REAL
 );
 
 
-CREATE TABLE rides (
+CREATE TABLE IF NOT EXISTS rides (
     ride_id INTEGER PRIMARY KEY AUTOINCREMENT,
     driver_id INTEGER NOT NULL,
 
@@ -29,7 +43,7 @@ CREATE TABLE rides (
 );
 
 
-CREATE TABLE bookings (
+CREATE TABLE IF NOT EXISTS bookings (
     booking_id INTEGER PRIMARY KEY AUTOINCREMENT,
     ride_id INTEGER NOT NULL,
     passenger_id INTEGER NOT NULL,
@@ -41,7 +55,7 @@ CREATE TABLE bookings (
 );
 
 
-CREATE TABLE reviews (
+CREATE TABLE IF NOT EXISTS reviews (
     review_id INTEGER PRIMARY KEY AUTOINCREMENT,
     ride_id INTEGER NOT NULL,
     reviewer_id INTEGER NOT NULL,
@@ -53,7 +67,7 @@ CREATE TABLE reviews (
 );
 
 
-CREATE TABLE messages (
+CREATE TABLE IF NOT EXISTS messages (
     message_id INTEGER PRIMARY KEY AUTOINCREMENT,
     sender_id INTEGER NOT NULL,
     receiver_id INTEGER NOT NULL,
@@ -63,3 +77,28 @@ CREATE TABLE messages (
     FOREIGN KEY (sender_id) REFERENCES users(user_id),
     FOREIGN KEY (receiver_id) REFERENCES users(user_id)
 );
+
+
+-- One row per route a user searched for (role 'rider') or published
+-- (role 'driver'). The suggestions feature learns from this table.
+CREATE TABLE IF NOT EXISTS trip_history (
+    trip_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('rider', 'driver')),
+
+    source_name TEXT,
+    source_lat REAL NOT NULL,
+    source_lng REAL NOT NULL,
+
+    dest_name TEXT,
+    dest_lat REAL NOT NULL,
+    dest_lng REAL NOT NULL,
+
+    trip_date TEXT NOT NULL,
+    trip_time TEXT NOT NULL,
+
+    FOREIGN KEY (user_id) REFERENCES users(user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_trip_history_user
+    ON trip_history (user_id, role, trip_date);

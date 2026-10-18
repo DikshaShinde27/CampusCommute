@@ -1,11 +1,16 @@
 import streamlit as st
 import folium
 from streamlit_folium import st_folium
-from datetime import date
+from datetime import date, datetime, time as dtime
+
+import auth
+import suggestions as sugg
 
 from db import (
-    add_user,
-    get_user_by_email,
+    initialize_database,
+    update_home,
+    record_trip,
+    get_trip_history,
     add_ride,
     get_available_rides
 )
@@ -22,7 +27,8 @@ from fares import (
 
 from geocoding import (
     search_places,
-    GeocodingError
+    GeocodingError,
+    LOCAL_PLACES
 )
 
 
@@ -182,6 +188,338 @@ def location_search(
 
 
 # =========================================================
+# DATABASE SETUP
+# =========================================================
+
+@st.cache_resource
+def setup_database():
+    """Create missing tables / upgrade an older database (runs once)."""
+    initialize_database()
+    return True
+
+
+setup_database()
+
+
+# =========================================================
+# LOGIN / SIGN UP
+# =========================================================
+
+CAMPUS_OPTION = "SIES GST Campus, Nerul"
+
+for _key in (
+    "user",
+    "signup_home_coords",
+    "signup_home_name",
+    "settings_home_coords",
+    "settings_home_name"
+):
+    if _key not in st.session_state:
+        st.session_state[_key] = None
+
+
+def show_login_page():
+    """Log in / Sign up screen, shown until the user is logged in."""
+
+    st.title("🚗 Smart Campus Commute")
+    st.caption("Institutional Carpooling & Fuel Cost Optimizer")
+
+    tab_login, tab_signup = st.tabs(["🔑 Log in", "📝 Sign up"])
+
+    with tab_login:
+
+        with st.form("login_form"):
+
+            login_email = st.text_input(
+                "Institutional Email ID",
+                placeholder="name@gst.sies.edu.in"
+            )
+
+            login_password = st.text_input(
+                "Password",
+                type="password"
+            )
+
+            login_submit = st.form_submit_button(
+                "Log in",
+                type="primary",
+                use_container_width=True
+            )
+
+        if login_submit:
+
+            logged_in, error = auth.login(login_email, login_password)
+
+            if error:
+                st.error(error)
+            else:
+                st.session_state["user"] = logged_in
+                st.rerun()
+
+    with tab_signup:
+
+        st.write(
+            "Use your SIES email "
+            f"(@{auth.ALLOWED_EMAIL_DOMAIN} or "
+            f"@gst.{auth.ALLOWED_EMAIL_DOMAIN})."
+        )
+
+        new_name = st.text_input("Full name", key="signup_name")
+
+        new_email = st.text_input(
+            "Institutional Email ID",
+            placeholder="name@gst.sies.edu.in",
+            key="signup_email"
+        )
+
+        new_password = st.text_input(
+            "Password (8+ characters, letters and numbers)",
+            type="password",
+            key="signup_password"
+        )
+
+        confirm_password = st.text_input(
+            "Confirm password",
+            type="password",
+            key="signup_confirm"
+        )
+
+        st.write("**Home location (optional)**")
+        st.caption(
+            "Lets us suggest your trips from day one, "
+            "before you have any history."
+        )
+
+        location_search(
+            "home location",
+            key="signup_home_search",
+            coords_key="signup_home_coords",
+            name_key="signup_home_name"
+        )
+
+        if st.session_state["signup_home_coords"]:
+            st.write(
+                "**Selected home:** "
+                f"{st.session_state['signup_home_name'] or 'Custom point'}"
+            )
+
+        if st.button(
+            "Create account",
+            type="primary",
+            use_container_width=True
+        ):
+
+            home = None
+
+            if st.session_state["signup_home_coords"]:
+                h_lat, h_lng = st.session_state["signup_home_coords"]
+                home = (
+                    st.session_state["signup_home_name"] or "Home",
+                    h_lat,
+                    h_lng
+                )
+
+            created, error = auth.signup(
+                new_name,
+                new_email,
+                new_password,
+                confirm_password,
+                home=home
+            )
+
+            if error:
+                st.error(error)
+            else:
+                st.session_state["user"] = created
+                st.session_state["signup_home_coords"] = None
+                st.session_state["signup_home_name"] = None
+                st.rerun()
+
+
+if st.session_state["user"] is None:
+    show_login_page()
+    st.stop()
+
+user = st.session_state["user"]
+
+
+# =========================================================
+# SIDEBAR: ACCOUNT + HOME LOCATION
+# =========================================================
+
+with st.sidebar:
+
+    st.write(f"👤 **{user['name']}**")
+    st.caption(user["email"])
+
+    if st.button("Log out", use_container_width=True):
+
+        # Clear everything, including locations picked on the maps
+        for _key in list(st.session_state.keys()):
+            del st.session_state[_key]
+
+        st.rerun()
+
+    st.divider()
+
+    st.write("### 🏠 Home location")
+    st.caption(user["home_name"] or "Not set yet")
+
+    location_search(
+        "home location",
+        key="settings_home_search",
+        coords_key="settings_home_coords",
+        name_key="settings_home_name"
+    )
+
+    if st.session_state["settings_home_coords"]:
+
+        if st.button("💾 Save as my home", use_container_width=True):
+
+            h_lat, h_lng = st.session_state["settings_home_coords"]
+            h_name = st.session_state["settings_home_name"] or "Home"
+
+            update_home(user["user_id"], h_name, h_lat, h_lng)
+
+            user["home_name"] = h_name
+            user["home_lat"] = h_lat
+            user["home_lng"] = h_lng
+
+            st.session_state["settings_home_coords"] = None
+            st.session_state["settings_home_name"] = None
+
+            st.rerun()
+
+
+# =========================================================
+# DAILY SUGGESTIONS
+# =========================================================
+
+def is_campus(lat, lng):
+    return (
+        sugg.distance_km(lat, lng, SIES_GST_LAT, SIES_GST_LON)
+        <= sugg.NAME_MATCH_KM
+    )
+
+
+def load_suggestions(role):
+    """Today's most likely routes for the logged-in user."""
+
+    home = None
+
+    if user["home_lat"] is not None and user["home_lng"] is not None:
+        home = (user["home_name"], user["home_lat"], user["home_lng"])
+
+    return sugg.get_suggestions(
+        get_trip_history(user["user_id"], role),
+        now=datetime.now(),
+        home=home,
+        places=LOCAL_PLACES
+    )
+
+
+def apply_suggestion(role, suggestion):
+    """
+    Fill the passenger or driver form with a suggested route.
+    Also used as a button callback, so it runs before the widgets
+    are drawn and may set their values.
+    """
+
+    start = (suggestion["source_lat"], suggestion["source_lng"])
+    end = (suggestion["dest_lat"], suggestion["dest_lng"])
+
+    if role == "rider":
+
+        st.session_state["pickup_coords"] = start
+        st.session_state["pickup_name"] = suggestion["source_label"]
+        st.session_state["last_rider_click"] = None
+
+        if is_campus(*end):
+            st.session_state["rider_destination"] = CAMPUS_OPTION
+        else:
+            st.session_state["rider_destination"] = "Custom Location"
+            st.session_state["dropoff_coords"] = end
+            st.session_state["dropoff_name"] = suggestion["dest_label"]
+
+    else:
+
+        st.session_state["driver_start_coords"] = start
+        st.session_state["driver_destination_coords"] = end
+        st.session_state["last_driver_click"] = None
+        st.session_state["driver_start"] = suggestion["source_label"]
+        st.session_state["driver_destination"] = suggestion["dest_label"]
+
+        if suggestion["typical_time"]:
+            hour, minute = suggestion["typical_time"].split(":")
+            st.session_state["driver_dept_time"] = dtime(
+                int(hour), int(minute)
+            )
+
+
+def render_suggestions(role):
+    """The 'Suggested for you today' panel of a tab."""
+
+    items = load_suggestions(role)
+
+    st.write("### ✨ Suggested for you today")
+
+    if not items:
+        st.caption(
+            "No suggestions yet. Search or publish a few trips, or set "
+            "your home location in the sidebar, and we will learn your "
+            "routine."
+        )
+        return
+
+    if st.session_state.get(f"auto_{role}"):
+        st.caption(
+            "We pre-filled your top suggestion below. "
+            "Change it any time."
+        )
+
+    for index, item in enumerate(items):
+
+        col_text, col_button = st.columns([4, 1])
+
+        with col_text:
+
+            st.markdown(
+                f"**{item['source_label']} → {item['dest_label']}**"
+            )
+
+            when = (
+                f" · usually around {item['typical_time']}"
+                if item["typical_time"] else ""
+            )
+
+            st.caption(f"{item['reason']}{when}")
+
+        with col_button:
+
+            st.button(
+                "Use",
+                key=f"use_{role}_{index}",
+                on_click=apply_suggestion,
+                args=(role, item),
+                use_container_width=True
+            )
+
+
+# On the first screen after logging in, pre-fill the top suggestion
+for _role in ("rider", "driver"):
+
+    if not st.session_state.get(f"prefilled_{_role}"):
+
+        st.session_state[f"prefilled_{_role}"] = True
+
+        _top = load_suggestions(_role)
+
+        if _top:
+            apply_suggestion(_role, _top[0])
+            st.session_state[f"auto_{_role}"] = True
+
+
+# =========================================================
 # TITLE
 # =========================================================
 
@@ -208,6 +546,10 @@ tab_rider, tab_driver = st.tabs(
 with tab_rider:
 
     st.subheader("Passenger Route Matching")
+
+    render_suggestions("rider")
+
+    st.divider()
 
     col_map, col_form = st.columns([2, 1])
 
@@ -298,11 +640,7 @@ with tab_rider:
 
         st.write("### Trip Details")
 
-        email = st.text_input(
-            "Institutional Email ID",
-            placeholder="student@sies.edu.in",
-            key="rider_email"
-        )
+        st.caption(f"Searching as {user['email']}")
 
         if st.session_state["pickup_coords"]:
 
@@ -326,9 +664,10 @@ with tab_rider:
         destination = st.selectbox(
             "Destination",
             [
-                "SIES GST Campus, Nerul",
+                CAMPUS_OPTION,
                 "Custom Location"
-            ]
+            ],
+            key="rider_destination"
         )
 
 
@@ -455,19 +794,7 @@ with tab_rider:
 
         if search_btn:
 
-            if not email:
-
-                st.warning(
-                    "Please enter your institutional email ID."
-                )
-
-            elif not email.lower().endswith("@sies.edu.in"):
-
-                st.error(
-                    "Please use a valid SIES institutional email."
-                )
-
-            elif not st.session_state["pickup_coords"]:
+            if not st.session_state["pickup_coords"]:
 
                 st.warning(
                     "Please select your pickup location."
@@ -475,26 +802,29 @@ with tab_rider:
 
             else:
 
-                # Find or create passenger
-                passenger = get_user_by_email(email)
-
-                if passenger is None:
-
-                    passenger_name = email.split("@")[0]
-
-                    passenger_id = add_user(
-                        passenger_name,
-                        email
-                    )
-
-                else:
-
-                    passenger_id = passenger["user_id"]
-
-
                 pickup = st.session_state["pickup_coords"]
                 passenger_destination = (
                     st.session_state["dropoff_coords"]
+                )
+
+                # Remember this route: it feeds tomorrow's suggestions
+                search_time = datetime.now()
+
+                record_trip(
+                    user["user_id"],
+                    "rider",
+                    st.session_state["pickup_name"],
+                    pickup[0],
+                    pickup[1],
+                    (
+                        st.session_state["dropoff_name"]
+                        if destination == "Custom Location"
+                        else CAMPUS_OPTION
+                    ),
+                    passenger_destination[0],
+                    passenger_destination[1],
+                    search_time.date().isoformat(),
+                    search_time.strftime("%H:%M")
                 )
 
                 rides = get_available_rides()
@@ -502,6 +832,10 @@ with tab_rider:
                 matching_rides = []
 
                 for ride in rides:
+
+                    # Do not match people with their own rides
+                    if ride["driver_id"] == user["user_id"]:
+                        continue
 
                     # Skip rides without coordinates
                     if (
@@ -586,7 +920,7 @@ with tab_rider:
 
                         st.write(
                             "**Driver:**",
-                            ride["driver_id"]
+                            ride["driver_name"]
                         )
 
                         st.write(
@@ -668,6 +1002,10 @@ with tab_driver:
 
     st.subheader("Publish a Ride Offer")
 
+    render_suggestions("driver")
+
+    st.divider()
+
     d_col1, d_col2 = st.columns(2)
 
 
@@ -677,11 +1015,7 @@ with tab_driver:
 
     with d_col1:
 
-        driver_email = st.text_input(
-            "Driver SIES Email ID",
-            placeholder="driver@sies.edu.in",
-            key="driver_email_input"
-        )
+        st.caption(f"Publishing as {user['email']}")
 
         start_location = st.text_input(
             "Start Location "
@@ -711,7 +1045,8 @@ with tab_driver:
     with d_col2:
 
         dept_time = st.time_input(
-            "Departure Time"
+            "Departure Time",
+            key="driver_dept_time"
         )
 
         mileage = st.number_input(
@@ -925,21 +1260,7 @@ with tab_driver:
 
     if publish_btn:
 
-        if not driver_email:
-
-            st.warning(
-                "Please enter your institutional email."
-            )
-
-        elif not driver_email.lower().endswith(
-            "@sies.edu.in"
-        ):
-
-            st.error(
-                "Please use your SIES institutional email."
-            )
-
-        elif not start_location:
+        if not start_location:
 
             st.warning(
                 "Please enter the driver's start location."
@@ -971,23 +1292,7 @@ with tab_driver:
             # FIND OR CREATE DRIVER
             # -------------------------------------------------
 
-            driver = get_user_by_email(
-                driver_email
-            )
-
-
-            if driver is None:
-
-                driver_name = driver_email.split("@")[0]
-
-                driver_id = add_user(
-                    driver_name,
-                    driver_email
-                )
-
-            else:
-
-                driver_id = driver["user_id"]
+            driver_id = user["user_id"]
 
 
             # -------------------------------------------------
@@ -1023,6 +1328,21 @@ with tab_driver:
             )
 
 
+            # Remember this route: it feeds tomorrow's suggestions
+            record_trip(
+                driver_id,
+                "driver",
+                start_location,
+                start_lat,
+                start_lng,
+                destination_location,
+                destination_lat,
+                destination_lng,
+                date.today().isoformat(),
+                dept_time.strftime("%H:%M")
+            )
+
+
             # -------------------------------------------------
             # SUCCESS MESSAGE
             # -------------------------------------------------
@@ -1037,7 +1357,7 @@ with tab_driver:
 
             st.write(
                 "**Driver Email:**",
-                driver_email
+                user["email"]
             )
 
             st.write(
