@@ -1,80 +1,82 @@
-import sqlite3
+import os
 from datetime import date, datetime, timedelta
-from pathlib import Path
+
+import psycopg
+from psycopg.rows import dict_row
+from dotenv import load_dotenv
 
 from suggestions import CLUSTER_KM, distance_km
 
 
-# Project folder
-BASE_DIR = Path(__file__).resolve().parent
+# Load environment variables from .env
+load_dotenv()
 
-# Database file
-DB_PATH = BASE_DIR / "database" / "campuscommute.db"
+DATABASE_URL = os.getenv("DATABASE_URL")
 
-# Schema file
-SCHEMA_PATH = BASE_DIR / "database" / "schema.sql"
+if not DATABASE_URL:
+    raise RuntimeError("DATABASE_URL not found in .env")
+
 
 # How many days of trip history the suggestions look at
 HISTORY_DAYS = 90
 
-# Columns added to `users` after the first version of the project.
-# (name, definition) - used to upgrade databases created earlier.
-_USER_COLUMNS = [
-    ("password_hash", "TEXT"),
-    ("failed_attempts", "INTEGER NOT NULL DEFAULT 0"),
-    ("locked_until", "TEXT"),
-    ("home_name", "TEXT"),
-    ("home_lat", "REAL"),
-    ("home_lng", "REAL"),
-]
 
-
+# =========================================================
+# DATABASE CONNECTION
+# =========================================================
 def get_connection():
     """
-    Create and return a connection to the SQLite database.
+    Create and return a connection to the Supabase PostgreSQL database.
+
+    dict_row keeps the same row["column_name"] style that the
+    original SQLite version used.
     """
 
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-    connection = sqlite3.connect(DB_PATH)
-
-    # Allows rows to be accessed using column names
-    connection.row_factory = sqlite3.Row
-
-    # Enable foreign key constraints
-    connection.execute("PRAGMA foreign_keys = ON")
-
-    return connection
+    return psycopg.connect(
+        DATABASE_URL,
+        row_factory=dict_row
+    )
 
 
 def initialize_database():
     """
-    Create missing tables from schema.sql and upgrade older databases.
+    Verify that the required PostgreSQL tables exist.
 
-    Safe to call on every start: existing tables and data are kept.
+    The database schema is already created in Supabase,
+    so we do not recreate the schema every time the app starts.
     """
+
+    required_tables = {
+        "users",
+        "rides",
+        "bookings",
+        "reviews",
+        "messages",
+        "trip_history",
+    }
 
     connection = get_connection()
 
     try:
-        with open(SCHEMA_PATH, "r", encoding="utf-8") as file:
-            schema = file.read()
+        rows = connection.execute(
+            """
+            SELECT table_name
+            FROM information_schema.tables
+            WHERE table_schema = 'public'
+              AND table_name = ANY(%s)
+            """,
+            (list(required_tables),)
+        ).fetchall()
 
-        connection.executescript(schema)
+        existing_tables = {row["table_name"] for row in rows}
 
-        # Old databases have a `users` table without the login columns
-        existing = {
-            row["name"]
-            for row in connection.execute("PRAGMA table_info(users)")
-        }
+        missing_tables = required_tables - existing_tables
 
-        for column, definition in _USER_COLUMNS:
-            if column not in existing:
-                connection.execute(
-                    f"ALTER TABLE users ADD COLUMN {column} {definition}"
-                )
-
-        connection.commit()
+        if missing_tables:
+            raise RuntimeError(
+                "Missing Supabase tables: "
+                + ", ".join(sorted(missing_tables))
+            )
 
     finally:
         connection.close()
@@ -96,19 +98,21 @@ def add_user(name, email, password_hash=None):
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO users (name, email, password_hash)
-            VALUES (?, ?, ?)
+            VALUES (%s, %s, %s)
+            RETURNING user_id
             """,
             (name, email, password_hash)
-        )
+        ).fetchone()
 
         connection.commit()
 
-        return cursor.lastrowid
+        return row["user_id"]
 
-    except sqlite3.IntegrityError:
+    except psycopg.IntegrityError:
+        connection.rollback()
         return None
 
     finally:
@@ -120,36 +124,38 @@ def get_user_by_email(email):
     Find a user using their email address.
 
     Returns:
-        sqlite3.Row if found
+        Dictionary-like row if found
         None if not found
     """
 
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        return connection.execute(
             """
             SELECT *
             FROM users
-            WHERE email = ?
+            WHERE email = %s
             """,
             (email,)
-        )
-
-        return cursor.fetchone()
+        ).fetchone()
 
     finally:
         connection.close()
 
 
 def get_user_by_id(user_id):
-    """Find a user by id (sqlite3.Row, or None)."""
+    """Find a user by id."""
 
     connection = get_connection()
 
     try:
         return connection.execute(
-            "SELECT * FROM users WHERE user_id = ?",
+            """
+            SELECT *
+            FROM users
+            WHERE user_id = %s
+            """,
             (user_id,)
         ).fetchone()
 
@@ -158,7 +164,7 @@ def get_user_by_id(user_id):
 
 
 def set_password(user_id, password_hash, name):
-    """Set the password (and name) of an account that had none."""
+    """Set the password and name of an account that had none."""
 
     connection = get_connection()
 
@@ -166,9 +172,11 @@ def set_password(user_id, password_hash, name):
         connection.execute(
             """
             UPDATE users
-            SET password_hash = ?, name = ?,
-                failed_attempts = 0, locked_until = NULL
-            WHERE user_id = ?
+            SET password_hash = %s,
+                name = %s,
+                failed_attempts = 0,
+                locked_until = NULL
+            WHERE user_id = %s
             """,
             (password_hash, name, user_id)
         )
@@ -180,7 +188,7 @@ def set_password(user_id, password_hash, name):
 
 
 def update_home(user_id, home_name, home_lat, home_lng):
-    """Save (or clear, with None values) the user's home location."""
+    """Save or clear the user's home location."""
 
     connection = get_connection()
 
@@ -188,8 +196,10 @@ def update_home(user_id, home_name, home_lat, home_lng):
         connection.execute(
             """
             UPDATE users
-            SET home_name = ?, home_lat = ?, home_lng = ?
-            WHERE user_id = ?
+            SET home_name = %s,
+                home_lat = %s,
+                home_lng = %s
+            WHERE user_id = %s
             """,
             (home_name, home_lat, home_lng, user_id)
         )
@@ -202,8 +212,10 @@ def update_home(user_id, home_name, home_lat, home_lng):
 
 def register_failed_login(user_id, max_attempts, lock_minutes):
     """
-    Count a wrong password. After `max_attempts` in a row the account
-    is locked for `lock_minutes` and the counter starts again.
+    Count a wrong password.
+
+    After max_attempts in a row, the account is locked
+    for lock_minutes and the counter starts again.
     """
 
     connection = get_connection()
@@ -213,13 +225,17 @@ def register_failed_login(user_id, max_attempts, lock_minutes):
             """
             UPDATE users
             SET failed_attempts = failed_attempts + 1
-            WHERE user_id = ?
+            WHERE user_id = %s
             """,
             (user_id,)
         )
 
         row = connection.execute(
-            "SELECT failed_attempts FROM users WHERE user_id = ?",
+            """
+            SELECT failed_attempts
+            FROM users
+            WHERE user_id = %s
+            """,
             (user_id,)
         ).fetchone()
 
@@ -232,8 +248,9 @@ def register_failed_login(user_id, max_attempts, lock_minutes):
             connection.execute(
                 """
                 UPDATE users
-                SET failed_attempts = 0, locked_until = ?
-                WHERE user_id = ?
+                SET failed_attempts = 0,
+                    locked_until = %s
+                WHERE user_id = %s
                 """,
                 (locked_until, user_id)
             )
@@ -253,8 +270,9 @@ def clear_failed_logins(user_id):
         connection.execute(
             """
             UPDATE users
-            SET failed_attempts = 0, locked_until = NULL
-            WHERE user_id = ?
+            SET failed_attempts = 0,
+                locked_until = NULL
+            WHERE user_id = %s
             """,
             (user_id,)
         )
@@ -266,7 +284,7 @@ def clear_failed_logins(user_id):
 
 
 # =========================================================
-# TRIP HISTORY (feeds the daily suggestions)
+# TRIP HISTORY
 # =========================================================
 
 def record_trip(
@@ -282,14 +300,12 @@ def record_trip(
     trip_time
 ):
     """
-    Remember a route the user searched (role 'rider') or published
-    (role 'driver').
+    Remember a route the user searched or published.
 
-    The same route twice on the same day is stored only once, so
-    pressing "Search" repeatedly does not inflate the history.
+    The same route twice on the same day is stored only once.
 
     Returns:
-        trip_id of the stored (or already existing) trip.
+        trip_id of the stored or already existing trip.
     """
 
     if role not in ("rider", "driver"):
@@ -302,7 +318,9 @@ def record_trip(
             """
             SELECT *
             FROM trip_history
-            WHERE user_id = ? AND role = ? AND trip_date = ?
+            WHERE user_id = %s
+              AND role = %s
+              AND trip_date = %s
             """,
             (user_id, role, trip_date)
         ).fetchall()
@@ -311,37 +329,54 @@ def record_trip(
 
             if (
                 distance_km(
-                    old["source_lat"], old["source_lng"],
-                    source_lat, source_lng
+                    old["source_lat"],
+                    old["source_lng"],
+                    source_lat,
+                    source_lng
                 ) <= CLUSTER_KM
                 and distance_km(
-                    old["dest_lat"], old["dest_lng"],
-                    dest_lat, dest_lng
+                    old["dest_lat"],
+                    old["dest_lng"],
+                    dest_lat,
+                    dest_lng
                 ) <= CLUSTER_KM
             ):
                 return old["trip_id"]
 
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO trip_history (
-                user_id, role,
-                source_name, source_lat, source_lng,
-                dest_name, dest_lat, dest_lng,
-                trip_date, trip_time
+                user_id,
+                role,
+                source_name,
+                source_lat,
+                source_lng,
+                dest_name,
+                dest_lat,
+                dest_lng,
+                trip_date,
+                trip_time
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING trip_id
             """,
             (
-                user_id, role,
-                source_name, source_lat, source_lng,
-                dest_name, dest_lat, dest_lng,
-                trip_date, trip_time
+                user_id,
+                role,
+                source_name,
+                source_lat,
+                source_lng,
+                dest_name,
+                dest_lat,
+                dest_lng,
+                trip_date,
+                trip_time
             )
-        )
+        ).fetchone()
 
         connection.commit()
 
-        return cursor.lastrowid
+        return row["trip_id"]
 
     finally:
         connection.close()
@@ -349,13 +384,13 @@ def record_trip(
 
 def get_trip_history(user_id, role, days=HISTORY_DAYS):
     """
-    The user's recent trips for one role, newest first.
-
-    Returns:
-        List of database rows (trips older than `days` are left out).
+    Return the user's recent trips for one role,
+    newest first.
     """
 
-    since = (date.today() - timedelta(days=days)).isoformat()
+    since = (
+        date.today() - timedelta(days=days)
+    ).isoformat()
 
     connection = get_connection()
 
@@ -364,7 +399,9 @@ def get_trip_history(user_id, role, days=HISTORY_DAYS):
             """
             SELECT *
             FROM trip_history
-            WHERE user_id = ? AND role = ? AND trip_date >= ?
+            WHERE user_id = %s
+              AND role = %s
+              AND trip_date >= %s
             ORDER BY trip_date DESC, trip_time DESC
             """,
             (user_id, role, since)
@@ -402,7 +439,7 @@ def add_ride(
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO rides (
                 driver_id,
@@ -418,7 +455,8 @@ def add_ride(
                 mileage,
                 fuel_price
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING ride_id
             """,
             (
                 driver_id,
@@ -434,11 +472,11 @@ def add_ride(
                 mileage,
                 fuel_price
             )
-        )
+        ).fetchone()
 
         connection.commit()
 
-        return cursor.lastrowid
+        return row["ride_id"]
 
     finally:
         connection.close()
@@ -447,28 +485,24 @@ def add_ride(
 def get_available_rides():
     """
     Get rides that still have seats and are today or later,
-    each with the driver's name as `driver_name`.
-
-    Returns:
-        List of database rows.
+    each with the driver's name as driver_name.
     """
 
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        return connection.execute(
             """
             SELECT rides.*, users.name AS driver_name
             FROM rides
-            JOIN users ON users.user_id = rides.driver_id
+            JOIN users
+                ON users.user_id = rides.driver_id
             WHERE rides.available_seats > 0
-              AND rides.ride_date >= ?
+              AND rides.ride_date >= %s
             ORDER BY rides.ride_date, rides.ride_time
             """,
             (date.today().isoformat(),)
-        )
-
-        return cursor.fetchall()
+        ).fetchall()
 
     finally:
         connection.close()
@@ -484,54 +518,53 @@ def add_booking(
 
     Returns:
         booking_id of the newly created booking.
+        None if the ride does not exist or does not have
+        enough available seats.
     """
 
     connection = get_connection()
 
     try:
-        # Check whether enough seats are available
-        cursor = connection.execute(
+        ride = connection.execute(
             """
             SELECT available_seats
             FROM rides
-            WHERE ride_id = ?
+            WHERE ride_id = %s
+            FOR UPDATE
             """,
             (ride_id,)
-        )
-
-        ride = cursor.fetchone()
+        ).fetchone()
 
         if ride is None:
+            connection.rollback()
             return None
 
         if ride["available_seats"] < seats_booked:
+            connection.rollback()
             return None
 
-        # Create booking
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO bookings (
                 ride_id,
                 passenger_id,
                 seats_booked
             )
-            VALUES (?, ?, ?)
+            VALUES (%s, %s, %s)
+            RETURNING booking_id
             """,
             (
                 ride_id,
                 passenger_id,
                 seats_booked
             )
-        )
+        ).fetchone()
 
-        booking_id = cursor.lastrowid
-
-        # Reduce available seats
         connection.execute(
             """
             UPDATE rides
-            SET available_seats = available_seats - ?
-            WHERE ride_id = ?
+            SET available_seats = available_seats - %s
+            WHERE ride_id = %s
             """,
             (
                 seats_booked,
@@ -541,7 +574,7 @@ def add_booking(
 
         connection.commit()
 
-        return booking_id
+        return row["booking_id"]
 
     finally:
         connection.close()
@@ -556,7 +589,7 @@ def add_review(
     """
     Add a review for a ride.
 
-    Rating should be between 1 and 5.
+    Rating must be between 1 and 5.
     """
 
     if rating < 1 or rating > 5:
@@ -565,7 +598,7 @@ def add_review(
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO reviews (
                 ride_id,
@@ -573,7 +606,8 @@ def add_review(
                 rating,
                 comment
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
+            RETURNING review_id
             """,
             (
                 ride_id,
@@ -581,11 +615,11 @@ def add_review(
                 rating,
                 comment
             )
-        )
+        ).fetchone()
 
         connection.commit()
 
-        return cursor.lastrowid
+        return row["review_id"]
 
     finally:
         connection.close()
@@ -607,7 +641,7 @@ def add_message(
     connection = get_connection()
 
     try:
-        cursor = connection.execute(
+        row = connection.execute(
             """
             INSERT INTO messages (
                 sender_id,
@@ -615,7 +649,8 @@ def add_message(
                 message,
                 sent_at
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (%s, %s, %s, %s)
+            RETURNING message_id
             """,
             (
                 sender_id,
@@ -623,11 +658,11 @@ def add_message(
                 message,
                 sent_at
             )
-        )
+        ).fetchone()
 
         connection.commit()
 
-        return cursor.lastrowid
+        return row["message_id"]
 
     finally:
         connection.close()
