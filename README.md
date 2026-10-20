@@ -139,7 +139,7 @@ The tests cover password hashing, sign-up and login rules, account lockout, trip
 
 ## Author
 
-Divya — B.Tech (2nd year), SIES Graduate School of Technology, Nerul.
+Divya, Diksha and Swaroop — B.Tech IT (2nd year), SIES Graduate School of Technology, Nerul.
 
 ## License
 
