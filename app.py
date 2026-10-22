@@ -6,6 +6,14 @@ from datetime import date, datetime, time as dtime
 import auth
 import suggestions as sugg
 
+from departure_time import (
+    WINDOW_CHOICES,
+    DEFAULT_WINDOW_MINUTES,
+    match_departure,
+    parse_ride_departure,
+    describe_offset
+)
+
 from db import (
     initialize_database,
     update_home,
@@ -434,6 +442,12 @@ def apply_suggestion(role, suggestion):
         st.session_state["pickup_name"] = suggestion["source_label"]
         st.session_state["last_rider_click"] = None
 
+        if suggestion["typical_time"]:
+            hour, minute = suggestion["typical_time"].split(":")
+            st.session_state["rider_pref_time"] = dtime(
+                int(hour), int(minute)
+            )
+
         if is_campus(*end):
             st.session_state["rider_destination"] = CAMPUS_OPTION
         else:
@@ -763,6 +777,23 @@ with tab_rider:
 
 
         # -------------------------------------------------
+        # PREFERRED DEPARTURE TIME
+        # -------------------------------------------------
+
+        pref_time = st.time_input(
+            "Preferred departure time",
+            key="rider_pref_time"
+        )
+
+        window_minutes = st.selectbox(
+            "Flexibility (± minutes)",
+            WINDOW_CHOICES,
+            index=WINDOW_CHOICES.index(DEFAULT_WINDOW_MINUTES),
+            key="rider_window"
+        )
+
+
+        # -------------------------------------------------
         # RESET PASSENGER LOCATION
         # -------------------------------------------------
 
@@ -824,12 +855,15 @@ with tab_rider:
                     passenger_destination[0],
                     passenger_destination[1],
                     search_time.date().isoformat(),
-                    search_time.strftime("%H:%M")
+                    pref_time.strftime("%H:%M")
                 )
 
                 rides = get_available_rides()
 
                 matching_rides = []
+
+                # Rides on the route that leave at a different time
+                other_time_departures = []
 
                 for ride in rides:
 
@@ -880,12 +914,44 @@ with tab_rider:
 
                     if pickup_matches and destination_matches:
 
-                        matching_rides.append(
-                            (
-                                ride,
-                                destination_distance
-                            )
+                        # Check departure time
+                        offset = match_departure(
+                            ride["ride_date"],
+                            ride["ride_time"],
+                            pref_time,
+                            search_time,
+                            window_minutes
                         )
+
+                        if offset is not None:
+
+                            matching_rides.append(
+                                (
+                                    ride,
+                                    destination_distance,
+                                    offset
+                                )
+                            )
+
+                        else:
+
+                            departure = parse_ride_departure(
+                                ride["ride_date"],
+                                ride["ride_time"]
+                            )
+
+                            # Only mention rides that have not left yet
+                            if (
+                                departure is not None
+                                and departure >= search_time
+                            ):
+                                other_time_departures.append(departure)
+
+
+                # Closest to the preferred time first
+                matching_rides.sort(
+                    key=lambda match: (abs(match[2]), match[1])
+                )
 
 
                 # -------------------------------------------------
@@ -895,7 +961,28 @@ with tab_rider:
                 st.write("## 🚗 Matching Rides")
 
 
-                if not matching_rides:
+                if not matching_rides and other_time_departures:
+
+                    leave_times = ", ".join(
+                        sorted(
+                            {
+                                d.strftime("%H:%M")
+                                if d.date() == search_time.date()
+                                else d.strftime("%d %b %H:%M")
+                                for d in other_time_departures
+                            }
+                        )
+                    )
+
+                    st.info(
+                        f"No rides within ±{window_minutes} minutes of "
+                        f"{pref_time.strftime('%H:%M')}, but "
+                        f"{len(other_time_departures)} ride(s) on your "
+                        f"route leave at: {leave_times}. "
+                        "Try changing your preferred time or flexibility."
+                    )
+
+                elif not matching_rides:
 
                     st.info(
                         "No matching rides found yet. "
@@ -910,7 +997,7 @@ with tab_rider:
                     )
 
 
-                    for ride, destination_distance in matching_rides:
+                    for ride, destination_distance, offset in matching_rides:
 
                         st.markdown("---")
 
@@ -932,6 +1019,11 @@ with tab_rider:
                         st.write(
                             "**Departure:**",
                             ride["ride_time"]
+                        )
+
+                        st.write(
+                            "**Time Difference:**",
+                            describe_offset(offset)
                         )
 
                         st.write(
